@@ -30,6 +30,12 @@ DbSize(){
     echo $(( $(wc -c < "$db") ))
 }
 
+# Convert a size in bytes (passed as a parameter) to MB, with two decimals
+ToMB(){
+    local hundredths=$(( $1 * 100 / 1048576 ))
+    printf "%d.%02d" $((hundredths / 100)) $((hundredths % 100))
+}
+
 # This function drops the working tables, including any left behind by an interrupted run.
 DropWorkTables(){
     RunSQL "DROP TABLE IF EXISTS Tmp; DROP TABLE IF EXISTS Var;" || $S_LOG -s err -d $S_NAME "Failed to drop the working tables Tmp and Var"
@@ -173,7 +179,7 @@ PurgeExpiredIPs(){
     # VACUUM needs the database for itself. If DSM is using it, the next run will try again.
     RunSQL "VACUUM;" || $S_LOG -s warn -d $S_NAME "VACUUM failed, the database was not shrunk"
 
-    $S_LOG -d $S_NAME "Purged $purged expired IPs, database size: $size_before -> $(DbSize) bytes"
+    $S_LOG -d $S_NAME "Purged $purged expired IPs, database size: $(ToMB "$size_before") -> $(ToMB "$(DbSize)") MB"
 }
 
 # This function logs a warning if the database is abnormally large.
@@ -182,7 +188,7 @@ CheckDbSize(){
     local rows=$(RunSQL "SELECT COUNT(*) FROM AutoBlockIP;")
 
     if [ "${size:-0}" -gt "$db_max_bytes" ]; then
-        $S_LOG -s warn -d $S_NAME "Database $db is too large: $size bytes (limit $db_max_bytes)"
+        $S_LOG -s warn -d $S_NAME "Database $db is too large: $(ToMB "$size") MB (limit $(ToMB "$db_max_bytes") MB)"
     fi
     if [ "${rows:-0}" -gt "$db_max_rows" ]; then
         $S_LOG -s warn -d $S_NAME "Table AutoBlockIP has too many rows: $rows (limit $db_max_rows)"
