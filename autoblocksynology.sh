@@ -134,6 +134,10 @@ UpdateKnownIPs(){
 .import ${temp_file} Tmp
 EOF
 
+    # Versions before v0.1.0 stored only the first group of an IPv6 address in IPStd. Delete those temporary
+    # blocks if they are still on the lists: they are inserted again by InsertNewIPs with the right IPStd.
+    RunSQL "DELETE FROM AutoBlockIP WHERE Deny = 1 AND ExpireTime > 0 AND IP LIKE '%:%' AND IP NOT LIKE '%::' AND IPStd LIKE '%:0000:0000:0000:0000:0000:0000:0000' AND IP IN (SELECT IP FROM Tmp);"
+
     # "Old" matches any row with the same IP, so that permanent blocks (ExpireTime = 0) and allow-list
     # rows (Deny = 0) are never re-inserted as new. Their ExpireTime is not changed.
     RunSQL "
@@ -185,11 +189,33 @@ CheckDbSize(){
     fi
 }
 
-# A utility function that converts a hexadecimal number (passed as a parameter) into its decimal equivalent.
-HexToDec(){
-if [ "$1" != "" ]; then
-    printf "%d" "$(( 0x$1 ))"
-fi
+# Convert an IPv6 address (passed as a parameter) to 8 groups of 4 uppercase hexadecimal digits.
+# Prints nothing if the address is not valid.
+ExpandIPv6(){
+    local ip6="$1"
+    local left right zeros group
+
+    case "$ip6" in *[!0-9A-Fa-f:]*|*:::*|*::*::*) return ;; esac
+
+    # Split into groups, replacing "::" by the missing zero groups
+    case "$ip6" in
+        *::*)
+            left="${ip6%%::*}"
+            right="${ip6#*::}"
+            set -- ${left//:/ } ${right//:/ }
+            [ $# -le 7 ] || return
+            zeros=""
+            while [ $# -lt 8 ]; do zeros="$zeros 0"; set -- "$@" 0; done
+            set -- ${left//:/ } $zeros ${right//:/ }
+            ;;
+        :*|*:) return ;;
+        *) set -- ${ip6//:/ } ;;
+    esac
+
+    [ $# -eq 8 ] || return
+    for group in "$@"; do [ ${#group} -le 4 ] || return; done
+
+    printf "%04X:%04X:%04X:%04X:%04X:%04X:%04X:%04X" 0x$1 0x$2 0x$3 0x$4 0x$5 0x$6 0x$7 0x$8
 }
 
 # This function standardizes the format of IP addresses. It converts IPv4 addresses to a standard format
@@ -205,15 +231,12 @@ StandardizeIPFormat(){
     if [[ $ip_addr =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         ipstd=$(printf "0000:0000:0000:0000:0000:FFFF:%02X%02X:%02X%02X" ${ip_addr//./' '})
     elif [[ $ip_addr =~ : ]]; then
-        local ip6=${ip_addr//::/"$(echo ":::::::::" | sed "s/${ip_addr//[^:]/}/:0/g")"}
-        ip6=${ip6//:/ }
-        ipstd=$(printf "%04X:%04X:%04X:%04X:%04X:%04X:%04X:%04X" $(HexToDec ${ip6}))
-    else
-        $S_LOG -s warn -d $S_NAME "IP not processed (incorrect IP format): $ip_addr"
-        return
+        ipstd=$(ExpandIPv6 "$ip_addr")
     fi
 
-    if [[ -n "$ipstd" ]]; then 
+    if [[ -z "$ipstd" ]]; then
+        $S_LOG -s warn -d $S_NAME "IP not processed (incorrect IP format): $ip_addr"
+    else
         formatted_ips+="${ip_addr},${start},${block_off},${ipstd}"$'\n'
         # echo $ip_addr
     fi
@@ -221,8 +244,9 @@ StandardizeIPFormat(){
 
 # This function is specific for NAS systems. It inserts the new IP addresses into the AutoBlockIP table.
 InsertNewIPsNAS(){
-    # Inserting data into the AutoBlockIP table from the 'Tmp' table. An IP added meanwhile (e.g. by DSM) is skipped.
-    RunSQL "INSERT OR IGNORE INTO AutoBlockIP SELECT IP, RecordTime, ExpireTime, 1, IPStd, NULL, NULL FROM Tmp WHERE IPStd IS NOT NULL;"
+    # Inserting data into the AutoBlockIP table from the 'Tmp' table. An IP added meanwhile (e.g. by DSM) is skipped,
+    # and so is another spelling (IPv6) of an IP that is permanently blocked or allow-listed.
+    RunSQL "INSERT OR IGNORE INTO AutoBlockIP SELECT IP, RecordTime, ExpireTime, 1, IPStd, NULL, NULL FROM Tmp WHERE IPStd IS NOT NULL AND IPStd NOT IN (SELECT IPStd FROM AutoBlockIP WHERE IPStd IS NOT NULL AND (Deny = 0 OR ExpireTime = 0));"
 
     # Dropping the 'Tmp' table
     RunSQL "DROP TABLE Tmp;"
@@ -230,8 +254,9 @@ InsertNewIPsNAS(){
 
 # Similar to InsertNewIPsNAS, this function inserts new IP addresses into the AutoBlockIP table.
 InsertNewIPsRouter(){
-    # Inserting data into the AutoBlockIP table from the 'Tmp' table. An IP added meanwhile (e.g. by DSM) is skipped.
-    RunSQL "INSERT OR IGNORE INTO AutoBlockIP SELECT IP, RecordTime, ExpireTime, 1, IPStd FROM Tmp WHERE IPStd IS NOT NULL;"
+    # Inserting data into the AutoBlockIP table from the 'Tmp' table. An IP added meanwhile (e.g. by DSM) is skipped,
+    # and so is another spelling (IPv6) of an IP that is permanently blocked or allow-listed.
+    RunSQL "INSERT OR IGNORE INTO AutoBlockIP SELECT IP, RecordTime, ExpireTime, 1, IPStd FROM Tmp WHERE IPStd IS NOT NULL AND IPStd NOT IN (SELECT IPStd FROM AutoBlockIP WHERE IPStd IS NOT NULL AND (Deny = 0 OR ExpireTime = 0));"
 
     # Dropping the 'Tmp' table
     RunSQL "DROP TABLE Tmp;"
